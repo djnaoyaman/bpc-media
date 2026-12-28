@@ -1,0 +1,75 @@
+name: MINA publication guard
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: mina-guard-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  publication-contract:
+    name: MINA publication contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm the exact live base and detect competing changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .mina/production.py
+      - name: Route checks by the complete change
+        id: risk
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 .mina/risk.py --base "$BASE_SHA"
+      - name: Verify routing and failure cases in disposable repositories
+        if: steps.risk.outputs.level == '4'
+        run: python3 .mina/test_risk.py
+      - name: Fault injection
+        run: python3 .mina/publish_guard.py --self-test
+      - name: Compare publication to the exact base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 .mina/publish_guard.py --base "$BASE_SHA" --report "$RUNNER_TEMP/mina-publication-report.json"
+      - name: Install decoder for changed images
+        if: steps.risk.outputs.raster == 'true'
+        run: python3 -m pip install Pillow
+      - name: Verify measurement policy and inspect affected pages and images
+        env:
+          LEVEL: ${{ steps.risk.outputs.level }}
+        run: python3 .mina/check.py "$LEVEL"
+      - run: node tests/mina-measure.cjs
+      - name: Exercise the site in Chromium and WebKit without external requests
+        if: steps.risk.outputs.level == '3' || steps.risk.outputs.level == '4'
+        run: |
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps chromium webkit
+          python3 .mina/browser.py
+      - name: Save audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mina-publication-report
+          path: |
+            ${{ runner.temp }}/mina-publication-report.json
+            ${{ runner.temp }}/mina-risk.json
+          if-no-files-found: warn
+          retention-days: 30
+  verify-public:
+    name: Compare public files after push
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 .mina/live.py
