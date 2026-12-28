@@ -45,17 +45,48 @@ def size_delta(a,b):
     m=0
     while m<min(len(a),len(b))-n and a[-1-m]==b[-1-m]: m+=1
     return max(len(a),len(b))-n-m
+# Skip comments and ordinary strings, including content: "url(...)". Resolve
+# stylesheet paths relative to the CSS file, inline CSS against the HTML base.
+CSS_REF = re.compile(r"""
+    /\*.*?\*/ |
+    (?:\burl\(\s*|@import\s+)
+    (?:"(?P<dq>(?:\\.|[^"\\])*)"|'(?P<sq>(?:\\.|[^'\\])*)') |
+    \burl\(\s*(?P<bare>(?:\\.|[^\\()"'\s])+)\s*\) |
+    "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*'
+""", re.I | re.S | re.X)
+def css_refs(source):
+    def unescape(m):
+        if m[1]:
+            value=int(m[1],16)
+            return chr(value) if 0<value<=0x10ffff and not 0xd800<=value<=0xdfff else '\ufffd'
+        return m[2] or ''
+    for match in CSS_REF.finditer(source):
+        ref=match['dq'] or match['sq'] or match['bare']
+        if ref and not ref.startswith('#'):
+            yield re.sub(r'\\(?:([0-9A-Fa-f]{1,6})\s?|\r?\n|(.))',unescape,ref)
+def broken_css(data,rel,site,paths):
+    base=urljoin(site,rel)
+    return Counter(path for ref in css_refs(data) if (path:=local(urljoin(base,ref),site)) is not None and path not in paths)
+
 class Page(HTMLParser):
     def __init__(self,raw):
         super().__init__(convert_charrefs=False)
         self.shape=[]; self.text=[]; self.controls=[]; self.active=[]; self.refs=[]
         self.ids=set(); self.articles=0; self.robots=[]; self.canon=[]; self.tracking=[]
         self.base=''; self.locks=[]; self.body=False; self.targets=set(); self.fragments=set()
+        self.marks=set(); self.anchors=[]
         self.original=raw; self.feed(raw); self.close()
     def handle_starttag(self,tag,attrs):
         a=dict(attrs); src=a.get('src') or ''; href=a.get('href') or ''
         token=self.get_starttag_text()
         self.shape.append(token)
+        if a.get('id'): self.marks.add(a['id'])
+        if tag=='a' and a.get('name'): self.marks.add(a['name'])
+        if tag in ('a','area') and '#' in href: self.anchors.append(href)
+        if tag in ('image','use'):
+            ref=href or a.get('xlink:href')
+            if ref and not ref.startswith('#'): self.refs.append(ref)
+        if a.get('style'): self.refs.extend(css_refs(a['style']))
         if tag=='body': self.body=True
         if a.get('id'): self.targets.add(a['id'])
         if tag=='a' and href.startswith('#') and len(href)>1: self.fragments.add(unquote(href[1:]))
@@ -82,6 +113,7 @@ class Page(HTMLParser):
         if tag=='body': self.body=False
         if tag in self.locks: self.locks.remove(tag)
     def handle_data(self,d):
+        if 'style' in self.locks: self.refs.extend(css_refs(d))
         if not self.body or self.locks:
             self.shape.append(('fixed',d))
             if 'script' in self.locks or 'style' in self.locks: self.active.append(d)
@@ -146,6 +178,7 @@ def scan(base,head,profile,config):
     errors=[]; levels={}; derived=[]; viewed=[]; raster=[]
     kiki=profile=='kikizake'
     if 'index.html' not in new_paths: errors.append('missing public index.html')
+    anchor_edits={}
     for p in changed:
         rel=p[len(prefix):] if public(p) else None
         if p not in after:
@@ -173,6 +206,7 @@ def scan(base,head,profile,config):
             cur=Page(new); prev=Page(old) if old is not None else None
             if rel is not None:
                 viewed.append(p)
+                anchor_edits[rel]=(prev,cur)
                 missing=cur.missing(rel,site,new_paths)-(prev.missing(rel,site,old_paths) if prev else set())
                 errors.extend('new broken reference: '+p+' -> '+x for x in sorted(missing))
                 if len(cur.canon)>1: errors.append('duplicate canonical: '+p)
@@ -186,6 +220,10 @@ def scan(base,head,profile,config):
             if kiki and rel is not None and p.endswith('index.html') and p!='_source/index.html' and '_source/index.html' in changed:
                 derived.append(p); continue
             levels[p]=4 if CONTROL.search(p) or p.startswith(('.github/','.mina/','tools/','tests/')) else html_level(prev,cur)
+        elif rel is not None and ext=='.css':
+            issues=broken_css(new,rel,site,new_paths)-broken_css(old or '',rel,site,old_paths)
+            errors.extend('new broken CSS asset: '+p+' -> '+x for x in sorted(issues))
+            levels[p]=file_level(p,old,new)
         elif rel is not None and ext=='.xml' and 'sitemap' in p.lower():
             def urls(data):
                 doc=ET.fromstring(data)
@@ -203,6 +241,42 @@ def scan(base,head,profile,config):
             if rel is not None and ext=='.json': json.loads(new)
             if rel is not None and p.endswith('robots.txt') and old and old!=new:
                 if re.findall(r'(?im)^\s*(?:User-agent|Disallow|Allow|Sitemap)\s*:.*',old)!=re.findall(r'(?im)^\s*(?:User-agent|Disallow|Allow|Sitemap)\s*:.*',new): errors.append('robots publication policy changed: '+p)
+    # Verify new static section links and preserve existing targets even if
+    # the referring document is unchanged. Only scan all pages on target loss.
+    if anchor_edits:
+        lost=set()
+        for rel,(prev,cur) in anchor_edits.items():
+            if prev:
+                lost.update((rel,t) for t in prev.marks-cur.marks)
+        targets={rel:cur.marks for rel,(_,cur) in anchor_edits.items()}
+        def links(rel,page,paths):
+            if page is None: return Counter()
+            base_url=urljoin(urljoin(site,rel),page.base)
+            result=Counter()
+            for raw in page.anchors:
+                u=urljoin(base_url,raw)
+                path=local(u,site)
+                if path is None: continue
+                if path not in paths and path+'/index.html' in paths: path+='/index.html'
+                fragment=unquote(urlsplit(u).fragment.split(':~:',1)[0])
+                if not fragment or fragment.lower()=='top' or fragment.startswith(('/','!')): continue
+                if path in paths and PurePosixPath(path).suffix.lower() in HTML:
+                    result[path,fragment]+=1
+            return result
+        for rel,(prev,cur) in anchor_edits.items():
+            active=links(rel,cur,new_paths)
+            added=active-links(rel,prev,old_paths)
+            for path,t in sorted(set(added)|(set(active)&lost)):
+                if path not in targets:
+                    targets[path]=Page(read(head,prefix+path).decode('utf-8-sig')).marks
+                if t not in targets[path]:
+                    errors.append('broken section link: '+rel+' -> '+path+'#'+t)
+        if lost:
+            for rel in sorted(new_paths-anchor_edits.keys()):
+                if PurePosixPath(rel).suffix.lower() not in HTML: continue
+                page=Page(read(head,prefix+rel).decode('utf-8-sig'))
+                for path,t in sorted(set(links(rel,page,new_paths))&lost):
+                    errors.append('removed linked section: '+rel+' -> '+path+'#'+t)
     for p in changed:
         if p in before and p in after and before[p][0]!=after[p][0]: levels[p]=4
     level=max(levels.values(),default=4)

@@ -52,6 +52,40 @@ def check():
     stripped=commit({key:page})
     assert scan(with_inline,stripped,'auto',config)['errors']
     print(len(trials)+2,'Git change fixtures passed')
+    git('checkout','--quiet','--detach',base)
+    intro='<body><a href="read/#%E7%AB%A0">read</a></body>'
+    dest='<body><h2 id="章">one</h2><a name="legacy"></a></body>'
+    css='body{background:url(../x.png)}'
+    start=commit({key:intro,'docs/read/index.html':dest,'docs/css/site.css':css})
+    cases=[
+        ({key:'<body><a href="read/#missing">link</a></body>'},True),
+        ({key:'<body><a href="#missing">link</a></body>'},True),
+        ({'docs/read/index.html':dest.replace('章','new')},True),
+        ({key:'<body><a href="read/?q=1#legacy">link</a></body>'},False),
+        ({key:'<body><a href="read/#new">go</a></body>','docs/read/index.html':dest.replace('章','new')},False),
+        ({key:'<body><a href="https://other.invalid/#x">offsite</a></body>'},False),
+        ({key:'<body><svg><image href="missing.svg"/></svg></body>'},True),
+        ({key:'<body><svg><use xlink:href="missing.svg#icon"/></svg></body>'},True),
+        ({key:'<body style="background:url(missing.png)"></body>'},True),
+        ({key:'<style>p{background:url("missing.png")}</style><body>ok</body>'},True),
+        ({'docs/css/site.css':'@import "missing.css";'},True),
+        ({'docs/css/site.css':'p{background:url(../gone.png?v=1)}'},True),
+        ({'docs/css/site.css':'p{background:url("../x.png?v=1#x")}'},False),
+        ({'docs/css/site.css':'/*url(fake)*/a{content:"url(fake)";filter:url(#local);background:url(data:image/png;base64,YQ==)}'},False),
+        ({'docs/css/site.css':r'p{background:url(../\78 .png)}'},False),
+        ({'docs/css/site.css':'p{background:url(../bad.png)}',key:intro.replace('read</','book</')},True),
+    ]
+    for changes,blocked in cases:
+        git('checkout','--quiet','--detach',start)
+        result=scan(start,commit(changes),'auto',config)
+        assert bool(result['errors'])==blocked and (not blocked or result['level']==4),(changes,result)
+    git('checkout','--quiet','--detach',start)
+    old=commit({'docs/css/site.css':'p{background:url(old.png)}',key:'<a href="#old">old</a>'})
+    next_rev=commit({'docs/css/site.css':'p{background:url(old.png);color:blue}',key:'<a href="#old">still old</a>'})
+    assert not scan(old,next_rev,'auto',config)['errors']
+    worse=commit({'docs/css/site.css':'p{background:url(old.png),url(old.png)}'})
+    assert scan(next_rev,worse,'auto',config)['errors']
+    print(len(cases)+2,'reference regression fixtures passed')
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp); check()
