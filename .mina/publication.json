@@ -1,0 +1,37 @@
+{
+  "version": "2.1.0",
+  "site_url": "https://djnaoyaman.github.io/bpc-media/",
+  "source_mode": "static",
+  "public_root": ".",
+  "analytics_mode": "consent",
+  "loader": "mina-measure.js",
+  "exclude": [
+    "tests",
+    "tools",
+    "scripts"
+  ],
+  "required_files": [
+    "index.html",
+    "sitemap.xml",
+    "mina-measure.js",
+    "watch/sg.html",
+    "gallery.js",
+    "mina-consent.css",
+    "gallery.css"
+  ],
+  "required_repo_files": [
+    "tests/mina-measure.cjs"
+  ],
+  "live_samples": [
+    "mina-measure.js",
+    "watch/sg.html",
+    "gallery.js",
+    "mina-consent.css",
+    "gallery.css"
+  ],
+  "samples": [
+    "watch/sg.html"
+  ],
+  "interaction": "filter",
+  "selector": "#q"
+}
