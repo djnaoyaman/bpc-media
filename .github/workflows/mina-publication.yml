@@ -73,3 +73,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 .mina/live.py
+        env:
+          GH_TOKEN: ${{ github.token }}
